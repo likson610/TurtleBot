@@ -13,8 +13,12 @@ from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformListener, LookupException, ConnectivityException, ExtrapolationException
 
-from astar import a_star, reachable_cells, world_to_grid, grid_to_world, traversable_trajectory
+from astar import a_star, world_to_grid, grid_to_world, traversable_trajectory
 from dwa import DWAConfig, dwa_control, braking_clear
+from frontier import (distance_field, frontier_closed, frontier_clusters,
+                      frontier_target_cells, select_frontier, standoff_path)
+
+FRONTIER_BLACKLIST_RADIUS = 0.5  # [m] around frontier cells that could not be closed
 
 
 def pose_xyyaw(transform):
@@ -44,6 +48,20 @@ class RobotNavigation(Node):
             self.declare_parameter(field, getattr(self.dwa_cfg, field))
             setattr(self.dwa_cfg, field, self.get_parameter(field).value)
         self.is_exploring = self.get_parameter('explore').value
+        # frontier selection: utility = size / (path distance + bias)
+        self.declare_parameter('frontier_min_size', 10)       # [cells]
+        self.declare_parameter('frontier_dist_bias', 1.0)     # [m]
+        self.declare_parameter('frontier_standoff', 1.0)      # [m] stop before the frontier
+        self.declare_parameter('frontier_min_drive', 1.0)     # [m] shortest drive towards a frontier
+        self.frontier_min_size = int(self.get_parameter('frontier_min_size').value)
+        self.frontier_dist_bias = float(self.get_parameter('frontier_dist_bias').value)
+        self.frontier_standoff = float(self.get_parameter('frontier_standoff').value)
+        self.frontier_min_drive = float(self.get_parameter('frontier_min_drive').value)
+        self.goal_cells = None           # world (x, y) of the frontier cells around the target
+        self.goal_truncated = False      # path ends before the frontier (standoff)
+        self.goal_frontier_cell = None   # world (x, y) of the nearest cell of the chosen cluster
+        self.frontier_blacklist = []     # world (x, y) of frontiers reached but never closed
+        self.last_stuck_target = None    # goal_frontier_cell of the previous stuck event
         # store init map as unknown
         self.init_map_data = None
 
@@ -123,6 +141,14 @@ class RobotNavigation(Node):
             self.publish_path_for_rviz()
             self.get_logger().warning('Mapa zmieniła przebieg trasy: STOP i ponowne planowanie.')
 
+        # frontier already revealed on the way -> pick the next one now
+        if (self.is_exploring and self.current_goal is not None and self.goal_cells is not None
+                and frontier_closed(data, self.cells_in_grid(self.goal_cells))
+                and self.get_robot_pose() is not None):
+            self.get_logger().info('Eksploracja: granica odkryta po drodze, nowy cel.')
+            self.trigger_exploration()
+            return
+
         # auto-drive mode
         if self.is_exploring and self.current_goal is None and self.get_robot_pose() is not None:
             self.trigger_exploration()
@@ -158,7 +184,7 @@ class RobotNavigation(Node):
             self.run_astar(current_pose[0], current_pose[1], goal_x, goal_y)
 
     def trigger_exploration(self):
-        """The farthest reachable point."""
+        """Frontier cluster with the best size / (path distance + bias)."""
         pose = self.get_robot_pose()
         if pose is None or self.init_map_data is None:
             return
@@ -168,6 +194,9 @@ class RobotNavigation(Node):
         self.target_idx = 0
         self.publish_path_for_rviz()
         self.current_goal = None
+        self.goal_cells = None
+        self.goal_frontier_cell = None
+        self.goal_truncated = False
         self.last_plan_time = self.get_clock().now()
 
         x, y, _ = pose
@@ -176,34 +205,45 @@ class RobotNavigation(Node):
             self.halt('Eksploracja: brak wolnego pola startowego obok robota.')
             return
 
-        free_space = (self.init_map_data == 0)
-        unknown_space = (self.init_map_data == -1)
-        unknown_dilated = binary_dilation(unknown_space, iterations=1)
-        frontiers = free_space & unknown_dilated
-
-        reachable = reachable_cells(self.grid_map, start_grid)
-        frontier_coords = np.argwhere(frontiers & reachable)
-        if len(frontier_coords) == 0:
+        dist = distance_field(self.grid_map, start_grid)
+        reachable = np.isfinite(dist)
+        clusters = frontier_clusters(self.init_map_data, reachable, self.frontier_min_size)
+        choice = None
+        if clusters:
+            blacklist = [tuple(c) for c in self.cells_in_grid(self.frontier_blacklist)]
+            choice = select_frontier(clusters, dist, self.map_resolution, self.frontier_dist_bias,
+                                     blacklist, FRONTIER_BLACKLIST_RADIUS,
+                                     min_dist=self.frontier_standoff + self.frontier_min_drive)
+        if choice is None:
             self.halt(
                 f'Eksploracja: brak osiągalnej granicy mapy '
                 f'(pola dostępne: {np.count_nonzero(reachable)}, '
-                f'pola granicy: {np.count_nonzero(frontiers)}). Czekam na nową mapę.')
+                f'fragmenty granicy: {len(clusters)}, '
+                f'zablokowane: {len(self.frontier_blacklist)}). Czekam na nową mapę.')
             return
 
-        dists = np.linalg.norm(frontier_coords - np.array(start_grid), axis=1)
-        target_grid = tuple(frontier_coords[np.argmax(dists)])
+        idx, target_grid = choice
         path = a_star(self.grid_map, start_grid, target_grid)
         if not path:
             self.halt('Eksploracja: nie udało się wyznaczyć trasy do wybranej granicy.')
             return
 
-        goal_x, goal_y = self.grid_to_world(*target_grid)
-        self.current_goal = (goal_x, goal_y)
-        self.path = [self.grid_to_world(p[0], p[1]) for p in path]
+        world_path = [self.grid_to_world(p[0], p[1]) for p in path]
+        self.path, self.goal_truncated = standoff_path(world_path, self.frontier_standoff,
+                                                       self.frontier_min_drive)
+        self.current_goal = self.path[-1]
+        target_cells = frontier_target_cells(clusters[idx], target_grid,
+                                             self.frontier_standoff / self.map_resolution)
+        self.goal_cells = [self.grid_to_world(r, c) for r, c in target_cells]
+        self.last_position = None  # restart stuck timer: planning and turning are not being stuck
+        self.goal_frontier_cell = self.grid_to_world(*target_grid)
         self.target_idx = 0
         self.last_stop_reason = None
         self.publish_path_for_rviz()
-        self.get_logger().info(f'Auto-Exploring to reachable frontier at ({goal_x:.2f}, {goal_y:.2f})')
+        length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(self.path, self.path[1:]))
+        self.get_logger().info(
+            f'Eksploracja: fragment {len(self.goal_cells)} komórek, trasa {length:.2f} m, '
+            f'cel ({self.current_goal[0]:.2f}, {self.current_goal[1]:.2f})')
 
 
     def run_astar(self, start_x, start_y, goal_x, goal_y):
@@ -238,6 +278,7 @@ class RobotNavigation(Node):
         self.path       = [self.grid_to_world(p[0], p[1]) for p in grid_path]
         self.target_idx = 0
         self.publish_path_for_rviz()
+        self.last_position = None  # restart stuck timer for the new path
         return True
 
     def nearest_free_cell(self, grid_row, grid_col, search_radius=8):
@@ -287,8 +328,19 @@ class RobotNavigation(Node):
         self.last_position = (x, y)
         self.last_position_time = now
 
-        # stuck during exploration -> change goal point
+        # stuck during exploration -> change goal point; stuck twice on the same frontier -> skip it
         if self.is_exploring:
+            target = self.goal_frontier_cell
+            if (target is not None and self.last_stuck_target is not None
+                    and math.hypot(target[0] - self.last_stuck_target[0],
+                                   target[1] - self.last_stuck_target[1]) < FRONTIER_BLACKLIST_RADIUS):
+                self.frontier_blacklist.append(target)
+                self.last_stuck_target = None
+                self.get_logger().warning(
+                    f'Eksploracja: dwa razy zablokowany przy tej samej granicy, pomijam ją '
+                    f'(zablokowane: {len(self.frontier_blacklist)}).')
+            else:
+                self.last_stuck_target = target
             self.trigger_exploration()
         elif self.current_goal is not None:
             if not self.run_astar(x, y, *self.current_goal):
@@ -354,6 +406,13 @@ class RobotNavigation(Node):
 
                 # explore mode -> find new goal point
                 if self.is_exploring:
+                    if (not self.goal_truncated and self.goal_frontier_cell is not None
+                            and self.init_map_data is not None
+                            and not frontier_closed(self.init_map_data, self.cells_in_grid(self.goal_cells))):
+                        self.frontier_blacklist.append(self.goal_frontier_cell)
+                        self.get_logger().warning(
+                            f'Eksploracja: granica przy celu nie zniknęła, pomijam ją '
+                            f'(zablokowane: {len(self.frontier_blacklist)}).')
                     self.trigger_exploration()
                 else:
                     self.get_logger().info("Manual goal reached.")
@@ -421,6 +480,10 @@ class RobotNavigation(Node):
 
     def world_to_grid(self, x, y):
         return world_to_grid(x, y, self.map_resolution, self.map_origin)
+
+    def cells_in_grid(self, points):
+        '''World (x, y) points -> (N, 2) grid indices in the current map (the SLAM origin can move).'''
+        return np.array([self.world_to_grid(x, y) for x, y in points], dtype=int).reshape(-1, 2)
 
     def grid_to_world(self, r, c):
         return grid_to_world(r, c, self.map_resolution, self.map_origin)
