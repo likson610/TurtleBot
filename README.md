@@ -2,10 +2,10 @@
 
 ## Kluczowe Funkcjonalności
 
-* ** Teleoperacja:** Zdalne sterowanie platformą za pomocą kontrolera.
-* ** Mapowanie (SLAM 2D):** Tworzenie map zamkniętego otoczenia w czasie rzeczywistym przy użyciu skanera LIDAR.
-* ** Fuzja Danych i Odometria:** Precyzyjna lokalizacja dzięki połączeniu danych z enkoderów na kołach oraz modułu IMU z wykorzystaniem filtru Kalmana.
-* ** Analiza Sygnału WiFi (Heatmap):** Zbieranie i wizualizacja danych o sile sygnału sieci (RSSI) nanoszonych dynamicznie na mapę przestrzenną.
+* **Teleoperacja:** Zdalne sterowanie platformą za pomocą kontrolera.
+* **Mapowanie (SLAM 2D):** Tworzenie map zamkniętego otoczenia w czasie rzeczywistym przy użyciu skanera LIDAR.
+* **Fuzja Danych i Odometria:** Precyzyjna lokalizacja dzięki połączeniu danych z enkoderów na kołach oraz modułu IMU z wykorzystaniem filtru Kalmana.
+* **Analiza Sygnału WiFi (Heatmap):** Zbieranie i wizualizacja danych o sile sygnału sieci (RSSI) nanoszonych dynamicznie na mapę przestrzenną.
 
 ##  Stos Technologiczny
 
