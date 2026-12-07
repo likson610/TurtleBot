@@ -7,7 +7,8 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from frontier import (distance_field, frontier_closed, frontier_clusters, frontier_remaining,
-                      frontier_target_cells, select_frontier, standoff_path)
+                      frontier_target_cells, initial_turn, path_from_predecessors, select_frontier,
+                      standoff_path)
 
 
 def test_distance_field_straight_and_wall():
@@ -19,6 +20,16 @@ def test_distance_field_straight_and_wall():
     grid[:, 2] = 1
     dist = distance_field(grid, (0, 0))
     assert np.isinf(dist[0, 4])
+
+
+def test_distance_field_path_respects_blocked_corner():
+    grid = np.zeros((3, 3), dtype=np.uint8)
+    grid[0, 1] = 1
+    dist, predecessors = distance_field(grid, (0, 0), return_predecessors=True)
+
+    assert dist[1, 1] == pytest.approx(2.0)
+    assert path_from_predecessors(predecessors, (0, 0), (1, 1)) == [(0, 0), (1, 0), (1, 1)]
+    assert path_from_predecessors(predecessors, (0, 0), (0, 1)) == []
 
 
 def test_clusters_drop_small():
@@ -62,6 +73,32 @@ def test_select_nearest_prefers_shorter_path_over_cluster_size():
     assert select_frontier([far, near], dist, 0.05, 1.0, [], 0.5, min_dist=2.0) == (0, (0, 0))
     assert select_frontier([far, near], dist, 0.05, 1.0, [], 0.5, min_dist=2.0,
                            prefer_nearest=True) == (1, (1, 3))
+
+
+def test_select_nearest_prefers_larger_cluster_at_equal_distance():
+    small, large = _cluster(0, 10), _cluster(1, 20)
+    dist = np.full((2, 20), 50.0)
+
+    assert select_frontier([small, large], dist, 0.05, 1.0, [], 0.5,
+                           prefer_nearest=True) == (1, (1, 0))
+
+
+def test_select_nearest_avoids_turning_back_for_slightly_shorter_route():
+    grid = np.zeros((1, 10), dtype=np.uint8)
+    start = (0, 4)
+    behind, ahead = (0, 0), (0, 9)
+    clusters = [np.array([behind]), np.array([ahead])]
+    resolution = 0.5
+    dist, predecessors = distance_field(grid, start, return_predecessors=True)
+
+    def turn_cost(cell):
+        path = path_from_predecessors(predecessors, start, cell)
+        return (0.08 / 0.3) * initial_turn(path, 0.0, resolution, 0.0)
+
+    assert select_frontier(clusters, dist, resolution, 1.0, [], 0.5,
+                           prefer_nearest=True) == (0, behind)
+    assert select_frontier(clusters, dist, resolution, 1.0, [], 0.5,
+                           prefer_nearest=True, turn_cost=turn_cost) == (1, ahead)
 
 
 @pytest.mark.parametrize('prefer_nearest', [False, True])

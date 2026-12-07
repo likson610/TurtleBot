@@ -44,7 +44,7 @@ def parse_args(argv=None, modes=('manual', 'goals', 'explore', 'keys'), default=
                         help='Limit skrętu w goals/explore lub skręt WASD, rad/s (maks. 2.84).')
     parser.add_argument('--frontier-strategy', choices=('utility', 'nearest'), default='utility',
                         help='Wybór granicy w explore: utility uwzględnia rozmiar i trasę (domyślnie), '
-                             'nearest wybiera najkrótszą trasę do granicy.')
+                             'nearest uwzględnia trasę i początkowy obrót robota.')
     parser.add_argument('--wifi', action='store_true',
                         help='Symulowany pomiar RSSI i mapa cieplna WiFi (/wifi/heatmap); wyniki w wifi_results/.')
     parser.add_argument('--ap', type=float, nargs=2, metavar=('X', 'Y'), default=[2.5, 2.0],

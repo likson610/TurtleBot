@@ -16,9 +16,11 @@ from tf2_ros import Buffer, TransformListener, LookupException, ConnectivityExce
 from astar import a_star, world_to_grid, grid_to_world, traversable_trajectory
 from dwa import DWAConfig, dwa_control, braking_clear
 from frontier import (distance_field, frontier_closed, frontier_clusters,
-                      frontier_target_cells, select_frontier, standoff_path)
+                      frontier_target_cells, initial_turn, path_from_predecessors,
+                      select_frontier, standoff_path)
 
 FRONTIER_BLACKLIST_RADIUS = 0.5  # [m] around frontier cells that could not be closed
+FRONTIER_MAP_WAIT = 2.0  # [s] wait for a map publication before rejecting a reached frontier
 
 
 def pose_xyyaw(transform):
@@ -65,11 +67,16 @@ class RobotNavigation(Node):
         self.goal_frontier_cell = None   # world (x, y) of the nearest cell of the chosen cluster
         self.frontier_blacklist = []     # world (x, y) of frontiers reached but never closed
         self.last_stuck_target = None    # goal_frontier_cell of the previous stuck event
+        self.exploration_start = None    # odometry (x, y) at the start of the active path
+        self.frontier_arrival = None     # time we reached a frontier and began waiting for /map
+        self.frontier_path_tail = []     # unused part of the path beyond the observation point
         # store init map as unknown
         self.init_map_data = None
 
         # stuck detection
         self.last_position = None
+        self.last_motion_target = None
+        self.last_heading_error = None
         self.last_position_time = self.get_clock().now()
         self.stuck_timeout = 3.0 
         self.stuck_distance = 0.05 # maximum distance 
@@ -101,6 +108,7 @@ class RobotNavigation(Node):
         self.latest_scan = None
         self.last_scan_time = None
         self.last_odom_time = None
+        self.odom_pose = None
         self.measured_v, self.measured_w = 0.0, 0.0
 
         self.path = []
@@ -144,17 +152,24 @@ class RobotNavigation(Node):
             self.publish_path_for_rviz()
             self.get_logger().warning('Mapa zmieniła przebieg trasy: STOP i ponowne planowanie.')
 
-        # frontier already revealed on the way -> pick the next one now
-        if (self.is_exploring and self.current_goal is not None and self.goal_cells is not None
-                and frontier_closed(data, self.cells_in_grid(self.goal_cells))
-                and self.get_robot_pose() is not None):
-            self.get_logger().info('Eksploracja: granica odkryta po drodze, nowy cel.')
-            self.trigger_exploration()
+        if self.frontier_arrival is not None:
+            self.frontier_arrival = None
+            if not frontier_closed(data, self.cells_in_grid(self.goal_cells)):
+                self.frontier_blacklist.append(self.goal_frontier_cell)
+                self.get_logger().warning(
+                    f'Eksploracja: granica przy celu pozostała po aktualizacji mapy, pomijam ją '
+                    f'(zablokowane: {len(self.frontier_blacklist)}).')
             return
 
-        # auto-drive mode
-        if self.is_exploring and self.current_goal is None and self.get_robot_pose() is not None:
-            self.trigger_exploration()
+        # Keep a valid path until the robot has made useful progress in odometry.
+        if (self.is_exploring and self.path and self.exploration_start is not None
+                and self.odom_pose is not None
+                and math.dist(self.exploration_start, self.odom_pose[:2]) >= self.frontier_min_drive
+                and frontier_closed(data, self.cells_in_grid(self.goal_cells))):
+            self.path = []
+            self.target_idx = 0
+            self.publish_path_for_rviz()
+            self.get_logger().info('Eksploracja: granica odkryta po drodze, nowy cel.')
 
     def scan_callback(self, msg):
         '''Fcn for LiDAR subscriber'''
@@ -163,8 +178,13 @@ class RobotNavigation(Node):
 
     def odom_callback(self, msg):
         v, w = msg.twist.twist.linear.x, msg.twist.twist.angular.z
-        if math.isfinite(v) and math.isfinite(w):
+        pose = msg.pose.pose
+        q = pose.orientation
+        yaw = math.atan2(2*(q.w*q.z + q.x*q.y), 1-2*(q.y*q.y + q.z*q.z))
+        x, y = pose.position.x, pose.position.y
+        if all(map(math.isfinite, (v, w, x, y, yaw))):
             self.measured_v, self.measured_w = v, w
+            self.odom_pose = (x, y, yaw)
             self.last_odom_time = Time.from_msg(msg.header.stamp)
 
     def goal_callback(self, msg):
@@ -176,6 +196,7 @@ class RobotNavigation(Node):
         self.stop()
         self.last_stop_reason = None # new goal -> report planning problems again
         self.is_exploring = False
+        self.frontier_arrival = None
         self.get_logger().info("Manual goal received - auto-drive mode disable.")
 
         goal_x = msg.pose.position.x
@@ -200,15 +221,27 @@ class RobotNavigation(Node):
         self.goal_cells = None
         self.goal_frontier_cell = None
         self.goal_truncated = False
+        self.exploration_start = None
+        self.frontier_path_tail = []
         self.last_plan_time = self.get_clock().now()
 
-        x, y, _ = pose
+        x, y, heading = pose
         start_grid = self.nearest_free_cell(*self.world_to_grid(x, y))
         if start_grid is None:
             self.halt('Eksploracja: brak wolnego pola startowego obok robota.')
             return
 
-        dist = distance_field(self.grid_map, start_grid)
+        prefer_nearest = self.frontier_strategy == 'nearest'
+        turn_cost = None
+        if prefer_nearest:
+            dist, predecessors = distance_field(self.grid_map, start_grid, return_predecessors=True)
+            metres_per_radian = self.dwa_cfg.max_linear_vel / max(self.dwa_cfg.max_angular_vel, 1e-6)
+
+            def turn_cost(cell):
+                path = path_from_predecessors(predecessors, start_grid, cell)
+                return metres_per_radian * initial_turn(path, heading, self.map_resolution, self.map_origin[2])
+        else:
+            dist = distance_field(self.grid_map, start_grid)
         reachable = np.isfinite(dist)
         clusters = frontier_clusters(self.init_map_data, reachable, self.frontier_min_size)
         choice = None
@@ -217,7 +250,7 @@ class RobotNavigation(Node):
             choice = select_frontier(clusters, dist, self.map_resolution, self.frontier_dist_bias,
                                      blacklist, FRONTIER_BLACKLIST_RADIUS,
                                      min_dist=self.frontier_standoff + self.frontier_min_drive,
-                                     prefer_nearest=self.frontier_strategy == 'nearest')
+                                     prefer_nearest=prefer_nearest, turn_cost=turn_cost)
         if choice is None:
             self.halt(
                 f'Eksploracja: brak osiągalnej granicy mapy '
@@ -227,7 +260,10 @@ class RobotNavigation(Node):
             return
 
         idx, target_grid = choice
-        path = a_star(self.grid_map, start_grid, target_grid)
+        if prefer_nearest:
+            path = path_from_predecessors(predecessors, start_grid, target_grid)
+        else:
+            path = a_star(self.grid_map, start_grid, target_grid)
         if not path:
             self.halt('Eksploracja: nie udało się wyznaczyć trasy do wybranej granicy.')
             return
@@ -235,18 +271,23 @@ class RobotNavigation(Node):
         world_path = [self.grid_to_world(p[0], p[1]) for p in path]
         self.path, self.goal_truncated = standoff_path(world_path, self.frontier_standoff,
                                                        self.frontier_min_drive)
+        if prefer_nearest and self.goal_truncated:
+            self.frontier_path_tail = world_path[len(self.path):]
         self.current_goal = self.path[-1]
         target_cells = frontier_target_cells(clusters[idx], target_grid,
                                              self.frontier_standoff / self.map_resolution)
         self.goal_cells = [self.grid_to_world(r, c) for r, c in target_cells]
         self.last_position = None  # restart stuck timer: planning and turning are not being stuck
+        self.exploration_start = self.odom_pose[:2] if self.odom_pose is not None else None
         self.goal_frontier_cell = self.grid_to_world(*target_grid)
         self.target_idx = 0
         self.last_stop_reason = None
         self.publish_path_for_rviz()
-        length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(self.path, self.path[1:]))
+        frontier_distance = dist[target_grid] * self.map_resolution
+        drive_distance = sum(math.dist(a, b) for a, b in zip(self.path, self.path[1:]))
         self.get_logger().info(
-            f'Eksploracja: fragment {len(self.goal_cells)} komórek, trasa {length:.2f} m, '
+            f'Eksploracja: strategia {self.frontier_strategy}, granica {len(clusters[idx])} komórek, '
+            f'do granicy {frontier_distance:.2f} m, do punktu zatrzymania {drive_distance:.2f} m, '
             f'cel ({self.current_goal[0]:.2f}, {self.current_goal[1]:.2f})')
 
 
@@ -304,32 +345,38 @@ class RobotNavigation(Node):
         return None
 
 
-    def check_if_stuck(self, x, y):
-        '''Operate stuck detection'''
+    def check_if_stuck(self, pose, target):
+        '''Replan after a lack of translation or progress towards the target heading.'''
         now = self.get_clock().now()
-        if self.last_position is None:
-            self.last_position = (x, y)
-            self.last_position_time = now
-            return
+        x, y, heading = pose
+        target_heading = math.atan2(target[1] - y, target[0] - x)
+        heading_error = abs(math.remainder(target_heading - heading, math.tau))
+        if self.last_position is None or self.last_motion_target != target:
+            self.last_motion_target = target
+            self.last_heading_error = heading_error
 
-        # Euklidean distance of motion - distnance stuck detection
-        dist_moved = math.hypot(x - self.last_position[0], y - self.last_position[1])
-        if dist_moved > self.stuck_distance:
-            self.last_position = (x, y)
+        if (self.last_position is None or
+                math.dist(self.odom_pose[:2], self.last_position[:2]) > self.stuck_distance or
+                self.turn_made_progress(heading_error)):
+            self.last_position = self.odom_pose
+            self.last_heading_error = heading_error
             self.last_position_time = now
-            return
+            return False
 
         # time stuck detection
         elapsed = (now - self.last_position_time).nanoseconds / 1e9
-        if elapsed < self.stuck_timeout: return
+        if elapsed < self.stuck_timeout:
+            return False
 
         # time from last replan
         if self.last_replan_time is not None:
-            if (now - self.last_replan_time).nanoseconds / 1e9 < self.replan_cooldown: return
+            if (now - self.last_replan_time).nanoseconds / 1e9 < self.replan_cooldown:
+                return False
 
         self.get_logger().warn("Stuck - attempting to escape...")
         self.last_replan_time = now
-        self.last_position = (x, y)
+        self.last_position = self.odom_pose
+        self.last_heading_error = heading_error
         self.last_position_time = now
 
         # stuck during exploration -> change goal point; stuck twice on the same frontier -> skip it
@@ -349,6 +396,27 @@ class RobotNavigation(Node):
         elif self.current_goal is not None:
             if not self.run_astar(x, y, *self.current_goal):
                 self.path = []
+        return True
+
+    def turn_made_progress(self, heading_error):
+        turned = abs(math.remainder(self.odom_pose[2] - self.last_position[2], math.tau))
+        min_turn = min(0.10, 0.5 * self.dwa_cfg.max_angular_vel * self.stuck_timeout)
+        return 0.0 < min_turn <= turned and self.last_heading_error - heading_error >= min_turn
+
+    def continue_to_frontier(self, pose):
+        if (not self.frontier_path_tail or
+                frontier_closed(self.init_map_data, self.cells_in_grid(self.goal_cells))):
+            return False
+        remaining = [pose] + [(x, y, 0.0) for x, y in self.frontier_path_tail]
+        if not traversable_trajectory(remaining, self.grid_map, self.map_resolution, self.map_origin):
+            return False
+        self.path = self.frontier_path_tail
+        self.frontier_path_tail = []
+        self.current_goal = self.path[-1]
+        self.target_idx = 0
+        self.goal_truncated = False
+        self.publish_path_for_rviz()
+        return True
 
     def control_loop(self):
         '''Main control function'''
@@ -376,6 +444,10 @@ class RobotNavigation(Node):
             return
         if not self.path:
             self.stop()
+            if self.frontier_arrival is not None:
+                if (now - self.frontier_arrival).nanoseconds / 1e9 < FRONTIER_MAP_WAIT:
+                    return
+                self.frontier_arrival = None
             if (self.grid_map is not None and (self.last_plan_time is None
                     or (now-self.last_plan_time).nanoseconds/1e9 >= 1.0)):
                 if self.is_exploring:
@@ -392,17 +464,14 @@ class RobotNavigation(Node):
             return
         x, y, theta = current_pose
 
-        self.check_if_stuck(x, y)
-        if not self.path:
-            self.stop()
-            return
-
         target_x, target_y = self.path[self.target_idx]
         # goal reached
         if math.hypot(target_x - x, target_y - y) < self.near_target_pos:
             self.target_idx += 1 # next point    
 
             if self.target_idx >= len(self.path):
+                if self.is_exploring and self.continue_to_frontier(current_pose):
+                    return
                 self.path = []
                 self.current_goal = None
                 self.publish_velocity(Twist())
@@ -411,18 +480,16 @@ class RobotNavigation(Node):
                 # explore mode -> find new goal point
                 if self.is_exploring:
                     if (not self.goal_truncated and self.goal_frontier_cell is not None
-                            and self.init_map_data is not None
                             and not frontier_closed(self.init_map_data, self.cells_in_grid(self.goal_cells))):
-                        self.frontier_blacklist.append(self.goal_frontier_cell)
-                        self.get_logger().warning(
-                            f'Eksploracja: granica przy celu nie zniknęła, pomijam ją '
-                            f'(zablokowane: {len(self.frontier_blacklist)}).')
-                    self.trigger_exploration()
+                        self.frontier_arrival = now
                 else:
                     self.get_logger().info("Manual goal reached.")
                 return
 
             target_x, target_y = self.path[self.target_idx]
+
+        if self.check_if_stuck(current_pose, (target_x, target_y)):
+            return
 
         # avoid obstacles
         try:

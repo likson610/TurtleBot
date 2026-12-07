@@ -1,35 +1,66 @@
 '''Frontier selection using cluster utility or shortest path distance.'''
 import math
-from heapq import heappop, heappush
 
 import numpy as np
 from scipy.ndimage import binary_dilation, label
-
-from astar import get_neighbors
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 
 EIGHT = np.ones((3, 3), dtype=bool)
 
 
-def distance_field(grid_map, start):
-    '''Dijkstra path distance in cells from start over free cells (grid_map == 0); inf if unreachable.'''
+def distance_field(grid_map, start, *, return_predecessors=False):
+    '''Shortest path lengths in cells, with an optional grid of flat predecessor indices.'''
     rows, cols = grid_map.shape
-    dist = np.full((rows, cols), np.inf)
     row, col = int(start[0]), int(start[1])
     if not (0 <= row < rows and 0 <= col < cols) or grid_map[row, col] != 0:
-        return dist
-    dist[row, col] = 0.0
-    pending = [(0.0, (row, col))]
-    while pending:
-        cost, current = heappop(pending)
-        if cost > dist[current]:
-            continue
-        neighbors, distances = get_neighbors(current, grid_map, rows, cols)
-        for neighbor, step in zip(neighbors, distances):
-            candidate = cost + step
-            if candidate < dist[neighbor]:
-                dist[neighbor] = candidate
-                heappush(pending, (candidate, neighbor))
-    return dist
+        distances = np.full(grid_map.shape, np.inf)
+        return (distances, np.full(grid_map.shape, -1)) if return_predecessors else distances
+
+    free = grid_map == 0
+    cells = np.arange(grid_map.size, dtype=np.int32).reshape(grid_map.shape)
+    vertical = free[:-1] & free[1:]
+    horizontal = free[:, :-1] & free[:, 1:]
+    diagonal = vertical[:, :-1] & vertical[:, 1:]  # all four cells must be free
+    starts = np.concatenate((cells[:-1][vertical], cells[:, :-1][horizontal],
+                             cells[:-1, :-1][diagonal], cells[:-1, 1:][diagonal]))
+    ends = np.concatenate((cells[1:][vertical], cells[:, 1:][horizontal],
+                           cells[1:, 1:][diagonal], cells[1:, :-1][diagonal]))
+    weights = np.ones(len(starts))
+    weights[np.count_nonzero(vertical) + np.count_nonzero(horizontal):] = math.sqrt(2)
+    graph = csr_matrix((weights, (starts, ends)), shape=(grid_map.size, grid_map.size))
+    result = dijkstra(graph, directed=False, indices=row * cols + col,
+                      return_predecessors=return_predecessors)
+    if return_predecessors:
+        distances, predecessors = result
+        return distances.reshape(grid_map.shape), predecessors.reshape(grid_map.shape)
+    return result.reshape(grid_map.shape)
+
+
+def path_from_predecessors(predecessors, start, target):
+    path = [target]
+    while target != start:
+        previous = int(predecessors[target])
+        if previous < 0:
+            return []
+        target = divmod(previous, predecessors.shape[1])
+        path.append(target)
+    return path[::-1]
+
+
+def initial_turn(path, heading, resolution, map_yaw):
+    '''Angle to the first 0.3 m of a grid path in the map frame.'''
+    if len(path) < 2:
+        return 0.0
+    start_row, start_col = path[0]
+    distance = 0.0
+    for previous, point in zip(path, path[1:]):
+        distance += math.dist(previous, point) * resolution
+        if distance >= 0.3:
+            break
+    row, col = point
+    direction = math.atan2(row - start_row, col - start_col) + map_yaw
+    return abs(math.remainder(direction - heading, math.tau))
 
 
 def frontier_mask(data):
@@ -49,16 +80,17 @@ def frontier_clusters(data, reachable, min_size):
 
 
 def select_frontier(clusters, dist, resolution, bias, blacklist, blacklist_radius, min_dist=0.0,
-                    *, prefer_nearest=False):
+                    *, prefer_nearest=False, turn_cost=None):
     choice = _select(clusters, dist, resolution, bias, blacklist, blacklist_radius,
-                     min_dist, prefer_nearest)
+                     min_dist, prefer_nearest, turn_cost)
     if choice is None and min_dist > 0.0:
         choice = _select(clusters, dist, resolution, bias, blacklist, blacklist_radius,
-                         0.0, prefer_nearest)
+                         0.0, prefer_nearest, turn_cost)
     return choice
 
 
-def _select(clusters, dist, resolution, bias, blacklist, blacklist_radius, min_dist, prefer_nearest):
+def _select(clusters, dist, resolution, bias, blacklist, blacklist_radius, min_dist,
+            prefer_nearest, turn_cost):
     best = None
     for i, cells in enumerate(clusters):
         cell_dists = dist[cells[:, 0], cells[:, 1]].copy()
@@ -71,9 +103,13 @@ def _select(clusters, dist, resolution, bias, blacklist, blacklist_radius, min_d
             continue
         nearest = (int(cells[j, 0]), int(cells[j, 1]))
         distance = cell_dists[j] * resolution
-        score = -distance if prefer_nearest else len(cells) / (distance + bias)
-        if best is None or score > best[0]:
-            best = (score, i, nearest)
+        if prefer_nearest:
+            cost = distance + (turn_cost(nearest) if turn_cost is not None else 0.0)
+            rank = (-cost, len(cells))
+        else:
+            rank = (len(cells) / (distance + bias),)
+        if best is None or rank > best[0]:
+            best = (rank, i, nearest)
     return None if best is None else (best[1], best[2])
 
 
