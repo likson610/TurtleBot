@@ -75,6 +75,13 @@ w rozpoznanym wolnym obszarze i przeciągnij strzałkę.
 python3 start.py explore --speed 0.08 --turn 0.3
 ```
 
+Domyślna strategia `utility` ocenia wielkość fragmentu granicy i długość
+trasy. Aby wybrać granicę o najkrótszej przejezdnej trasie, użyj `nearest`:
+
+```bash
+python3 start.py explore --frontier-strategy nearest --speed 0.08 --turn 0.3
+```
+
 Obserwuj przyrost mapy w RViz. Wskazanie celu przez **2D Goal Pose** przełącza
 robota na jazdę do wskazanego punktu. Aby wznowić eksplorację, zatrzymaj sesję
 i ponownie uruchom `explore`.

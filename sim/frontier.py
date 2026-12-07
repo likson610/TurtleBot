@@ -1,4 +1,4 @@
-'''Frontier selection for exploration: utility = cluster size / (path distance + bias).'''
+'''Frontier selection using cluster utility or shortest path distance.'''
 import math
 from heapq import heappop, heappush
 
@@ -48,20 +48,17 @@ def frontier_clusters(data, reachable, min_size):
     return clusters
 
 
-def select_frontier(clusters, dist, resolution, bias, blacklist, blacklist_radius, min_dist=0.0):
-    '''Best cluster by size / (path distance [m] + bias). Returns (index, nearest cell) or None.
-
-    Cells closer than min_dist [m] are skipped: the robot already sees them, and frontier cells
-    right next to it are usually sensor shadows that only close once it moves. If nothing is
-    left beyond min_dist, the close cells are used after all.
-    '''
-    choice = _select(clusters, dist, resolution, bias, blacklist, blacklist_radius, min_dist)
+def select_frontier(clusters, dist, resolution, bias, blacklist, blacklist_radius, min_dist=0.0,
+                    *, prefer_nearest=False):
+    choice = _select(clusters, dist, resolution, bias, blacklist, blacklist_radius,
+                     min_dist, prefer_nearest)
     if choice is None and min_dist > 0.0:
-        choice = _select(clusters, dist, resolution, bias, blacklist, blacklist_radius, 0.0)
+        choice = _select(clusters, dist, resolution, bias, blacklist, blacklist_radius,
+                         0.0, prefer_nearest)
     return choice
 
 
-def _select(clusters, dist, resolution, bias, blacklist, blacklist_radius, min_dist):
+def _select(clusters, dist, resolution, bias, blacklist, blacklist_radius, min_dist, prefer_nearest):
     best = None
     for i, cells in enumerate(clusters):
         cell_dists = dist[cells[:, 0], cells[:, 1]].copy()
@@ -73,7 +70,8 @@ def _select(clusters, dist, resolution, bias, blacklist, blacklist_radius, min_d
         if not math.isfinite(cell_dists[j]):
             continue
         nearest = (int(cells[j, 0]), int(cells[j, 1]))
-        score = len(cells) / (cell_dists[j] * resolution + bias)
+        distance = cell_dists[j] * resolution
+        score = -distance if prefer_nearest else len(cells) / (distance + bias)
         if best is None or score > best[0]:
             best = (score, i, nearest)
     return None if best is None else (best[1], best[2])

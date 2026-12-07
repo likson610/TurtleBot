@@ -48,11 +48,14 @@ class RobotNavigation(Node):
             self.declare_parameter(field, getattr(self.dwa_cfg, field))
             setattr(self.dwa_cfg, field, self.get_parameter(field).value)
         self.is_exploring = self.get_parameter('explore').value
-        # frontier selection: utility = size / (path distance + bias)
+        self.declare_parameter('frontier_strategy', 'utility')
         self.declare_parameter('frontier_min_size', 10)       # [cells]
         self.declare_parameter('frontier_dist_bias', 1.0)     # [m]
         self.declare_parameter('frontier_standoff', 1.0)      # [m] stop before the frontier
         self.declare_parameter('frontier_min_drive', 1.0)     # [m] shortest drive towards a frontier
+        self.frontier_strategy = self.get_parameter('frontier_strategy').value
+        if self.frontier_strategy not in ('utility', 'nearest'):
+            raise ValueError('frontier_strategy must be utility or nearest.')
         self.frontier_min_size = int(self.get_parameter('frontier_min_size').value)
         self.frontier_dist_bias = float(self.get_parameter('frontier_dist_bias').value)
         self.frontier_standoff = float(self.get_parameter('frontier_standoff').value)
@@ -184,7 +187,7 @@ class RobotNavigation(Node):
             self.run_astar(current_pose[0], current_pose[1], goal_x, goal_y)
 
     def trigger_exploration(self):
-        """Frontier cluster with the best size / (path distance + bias)."""
+        """Choose an eligible frontier and plan a path towards it."""
         pose = self.get_robot_pose()
         if pose is None or self.init_map_data is None:
             return
@@ -213,7 +216,8 @@ class RobotNavigation(Node):
             blacklist = [tuple(c) for c in self.cells_in_grid(self.frontier_blacklist)]
             choice = select_frontier(clusters, dist, self.map_resolution, self.frontier_dist_bias,
                                      blacklist, FRONTIER_BLACKLIST_RADIUS,
-                                     min_dist=self.frontier_standoff + self.frontier_min_drive)
+                                     min_dist=self.frontier_standoff + self.frontier_min_drive,
+                                     prefer_nearest=self.frontier_strategy == 'nearest')
         if choice is None:
             self.halt(
                 f'Eksploracja: brak osiągalnej granicy mapy '

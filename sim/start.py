@@ -42,6 +42,9 @@ def parse_args(argv=None, modes=('manual', 'goals', 'explore', 'keys'), default=
                         help='Limit jazdy w goals/explore lub prędkość WASD, m/s (maks. 0.22).')
     parser.add_argument('--turn', type=positive_number, default=0.7,
                         help='Limit skrętu w goals/explore lub skręt WASD, rad/s (maks. 2.84).')
+    parser.add_argument('--frontier-strategy', choices=('utility', 'nearest'), default='utility',
+                        help='Wybór granicy w explore: utility uwzględnia rozmiar i trasę (domyślnie), '
+                             'nearest wybiera najkrótszą trasę do granicy.')
     parser.add_argument('--wifi', action='store_true',
                         help='Symulowany pomiar RSSI i mapa cieplna WiFi (/wifi/heatmap); wyniki w wifi_results/.')
     parser.add_argument('--ap', type=float, nargs=2, metavar=('X', 'Y'), default=[2.5, 2.0],
@@ -263,6 +266,7 @@ def build_launch(args):
         after_spawn.append(ExecuteProcess(
             cmd=[sys.executable, str(HERE / 'navigation.py'), '--ros-args',
                  '-p', 'use_sim_time:=true', '-p', f'explore:={str(args.mode == "explore").lower()}',
+                 '-p', f'frontier_strategy:={args.frontier_strategy}',
                  '-p', f'max_linear_vel:={args.speed}',
                  '-p', f'max_angular_vel:={args.turn}',
                  '-p', f'min_angular_vel:={-args.turn}'], output='screen',

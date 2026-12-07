@@ -52,35 +52,54 @@ def test_select_prefers_big_close():
     assert idx == 1
 
 
-def test_select_skips_blacklist_and_inf():
+def test_select_nearest_prefers_shorter_path_over_cluster_size():
+    far, near = _cluster(0, 40), _cluster(1, 10)
+    dist = np.full((2, 40), np.inf)
+    dist[0, :40] = 80.0  # 4 m
+    dist[1, :10] = 45.0
+    dist[1, 3] = 44.0   # 2.2 m
+
+    assert select_frontier([far, near], dist, 0.05, 1.0, [], 0.5, min_dist=2.0) == (0, (0, 0))
+    assert select_frontier([far, near], dist, 0.05, 1.0, [], 0.5, min_dist=2.0,
+                           prefer_nearest=True) == (1, (1, 3))
+
+
+@pytest.mark.parametrize('prefer_nearest', [False, True])
+def test_select_skips_blacklist_and_inf(prefer_nearest):
     a = _cluster(0, 12)
     dist = np.full((10, 30), np.inf)
     dist[0, :12] = 5.0
     dist[0, 0] = 1.0  # nearest cell of the cluster
-    assert select_frontier([a], dist, 0.05, 1.0, [(0, 5)], 0.5) is None  # 0.25 m away
+    assert select_frontier([a], dist, 0.05, 1.0, [(0, 5)], 0.5,
+                           prefer_nearest=prefer_nearest) is None  # 0.25 m away
 
     dist_inf = np.full((10, 30), np.inf)
-    assert select_frontier([a], dist_inf, 0.05, 1.0, [], 0.5) is None
+    assert select_frontier([a], dist_inf, 0.05, 1.0, [], 0.5,
+                           prefer_nearest=prefer_nearest) is None
 
 
-def test_select_ignores_cells_closer_than_min_dist():
+@pytest.mark.parametrize('prefer_nearest', [False, True])
+def test_select_ignores_cells_closer_than_min_dist(prefer_nearest):
     # one big cluster whose nearest cell touches the robot (sensor shadow), farther part at 1.5 m
     a = _cluster(0, 30)
     dist = np.full((10, 30), np.inf)
     dist[0, :] = 30.0       # 1.5 m
     dist[0, 0] = 1.0        # 0.05 m — right next to the robot
-    idx, cell = select_frontier([a], dist, 0.05, 1.0, [], 0.5, min_dist=1.0)
+    idx, cell = select_frontier([a], dist, 0.05, 1.0, [], 0.5, min_dist=1.0,
+                                prefer_nearest=prefer_nearest)
     assert idx == 0
     assert dist[cell] == 30.0
 
 
-def test_select_falls_back_when_all_cells_close():
-    a = _cluster(0, 12)
+@pytest.mark.parametrize('prefer_nearest', [False, True])
+def test_select_falls_back_when_all_cells_close(prefer_nearest):
+    far, near = _cluster(0, 30), _cluster(1, 10)
     dist = np.full((10, 30), np.inf)
-    dist[0, :12] = 4.0      # 0.2 m, all closer than min_dist
-    idx, cell = select_frontier([a], dist, 0.05, 1.0, [], 0.5, min_dist=1.0)
-    assert idx == 0
-    assert dist[cell] == 4.0
+    dist[0, :30] = 12.0     # 0.6 m
+    dist[1, :10] = 4.0      # 0.2 m
+    choice = select_frontier([far, near], dist, 0.05, 1.0, [], 0.5, min_dist=1.0,
+                             prefer_nearest=prefer_nearest)
+    assert choice == ((1, (1, 0)) if prefer_nearest else (0, (0, 0)))
 
 
 def test_standoff_path():
