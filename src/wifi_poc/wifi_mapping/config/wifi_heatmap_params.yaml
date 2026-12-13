@@ -1,0 +1,28 @@
+/**:
+  ros__parameters:
+    min_rssi: -90.0
+    max_rssi: -40.0
+
+wifi_heatmap_node:
+  ros__parameters:
+    target_ssid: "MikroTik-EFC94C"    # ros2 param set /wifi_heatmap_node target_ssid "ssid"
+    target_bssid: ""
+    resolution: 0.2
+    map_frame: "map"
+    base_frame: ""
+    map_topic: "/map"
+    use_latest_tf_fallback: false
+    max_tf_wait: 2.0         # [s] ile czekać na TF dla stempla skanu
+    mask_radius: 0.5         # [m] zasięg heatmapy wokół pomiarów
+    mask_unknown_map: true
+    min_points: 4
+    publish_period: 3.0      # [s]
+    rbf_function: "linear"
+    rbf_smooth: 0.5
+    color_scale: "auto"      # "auto" = skala z zakresu pomiarów, "fixed" = min_rssi:max_rssi
+    color_min_span: 6.0      # [dB] minimalny zakres skali "auto"
+    max_points: 400          # limit punktów interpolacji
+    dedup_distance: 0.25     # [m] pomiary w tej samej komórce są uśredniane
+    log_dir: "~/wifi_results"
+    verbose: false
+    clip_to_measured: true   # interpolacja nie wychodzi poza zakres zmierzonych RSSI
