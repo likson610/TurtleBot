@@ -34,6 +34,7 @@ class RobotNavigation(Node):
 
         # auto-explore flag
         self.declare_parameter('explore', False)
+        self.declare_parameter('map_topic', '/map')  # /map_nav = SLAM map + LIDAR free space
         self.declare_parameter('base_frame', 'base_footprint')
         self.declare_parameter('scan_timeout', 0.5)
         self.declare_parameter('tf_timeout', 1.0)
@@ -70,6 +71,8 @@ class RobotNavigation(Node):
         self.last_position_time = self.get_clock().now()
         self.stuck_timeout = 3.0 
         self.stuck_distance = 0.05 # maximum distance 
+        self.stuck_heading = 0.3 # [rad] turning more than this also counts as progress
+        self.last_heading = 0.0
         self.replan_cooldown = 5.0 # replan after this time
         self.last_replan_time = None
         self.current_goal = None
@@ -81,7 +84,7 @@ class RobotNavigation(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
         # subscribers
-        self.map_sub = self.create_subscription(OccupancyGrid, '/map', self.map_callback, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)) # map
+        self.map_sub = self.create_subscription(OccupancyGrid, self.get_parameter('map_topic').value, self.map_callback, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)) # map
         self.scan_sub = self.create_subscription(LaserScan,     '/scan',      self.scan_callback, qos_profile_sensor_data) # lidar
         self.odom_sub = self.create_subscription(Odometry, '/odom', self.odom_callback, qos_profile_sensor_data)
         self.goal_sub = self.create_subscription(PoseStamped,   '/goal_pose', self.goal_callback, 10) # pointing a goal point from rviz2
@@ -300,18 +303,21 @@ class RobotNavigation(Node):
         return None
 
 
-    def check_if_stuck(self, x, y):
+    def check_if_stuck(self, x, y, theta):
         '''Operate stuck detection'''
         now = self.get_clock().now()
         if self.last_position is None:
             self.last_position = (x, y)
+            self.last_heading = theta
             self.last_position_time = now
             return
 
-        # Euklidean distance of motion - distnance stuck detection
+        # progress = moved some distance or turned in place (turning towards a new goal is not being stuck)
         dist_moved = math.hypot(x - self.last_position[0], y - self.last_position[1])
-        if dist_moved > self.stuck_distance:
+        turned = abs(math.atan2(math.sin(theta - self.last_heading), math.cos(theta - self.last_heading)))
+        if dist_moved > self.stuck_distance or turned > self.stuck_heading:
             self.last_position = (x, y)
+            self.last_heading = theta
             self.last_position_time = now
             return
 
@@ -326,6 +332,7 @@ class RobotNavigation(Node):
         self.get_logger().warn("Stuck - attempting to escape...")
         self.last_replan_time = now
         self.last_position = (x, y)
+        self.last_heading = theta
         self.last_position_time = now
 
         # stuck during exploration -> change goal point; stuck twice on the same frontier -> skip it
@@ -388,7 +395,7 @@ class RobotNavigation(Node):
             return
         x, y, theta = current_pose
 
-        self.check_if_stuck(x, y)
+        self.check_if_stuck(x, y, theta)
         if not self.path:
             self.stop()
             return

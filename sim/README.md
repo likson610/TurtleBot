@@ -35,6 +35,12 @@ Przy niestandardowej instalacji użyj pliku `setup.bash` z tej instalacji.
 Wybierz jeden tryb. Przed zmianą zakończ sterowanie klawiszem **Q**, jeśli
 działa, i zatrzymaj symulację przez **Ctrl+C**.
 
+> **Ważne:** do każdego polecenia `start.py` (poza `keys`) dodaj
+> `--hardware-rendering`, np. `python3 start.py manual --hardware-rendering`.
+> Bez tej flagi `start.py` wymusza renderowanie na CPU (`LIBGL_ALWAYS_SOFTWARE=1`),
+> a z nowszą Mesą (np. 25.2 na Ubuntu 24.04) Gazebo pada wtedy zaraz po
+> pojawieniu się robota: `Segmentation fault` w `libgallium`, `exit code 139`.
+
 ### Jazda ręczna (WASD)
 
 Terminal 1:
@@ -78,6 +84,17 @@ python3 start.py explore --speed 0.08 --turn 0.3
 Obserwuj przyrost mapy w RViz. Wskazanie celu przez **2D Goal Pose** przełącza
 robota na jazdę do wskazanego punktu. Aby wznowić eksplorację, zatrzymaj sesję
 i ponownie uruchom `explore`.
+
+Przykładowy przejazd z LIDAR-em 2 m: `sim_results/explore_lidar_2m.mp4`.
+
+### Zasięg LIDAR-u i mapa `/map_nav`
+
+Symulowany LIDAR ma domyślnie zasięg **2 m** (`--lidar-range M`, np. `3.5` dla
+oryginalnego LDS-01 TurtleBota3). `slam_toolbox` buduje mapę tylko z trafień
+w przeszkody, więc przy krótkim zasięgu w otwartej przestrzeni jego mapa
+(`/map`) jest mała. Węzeł `free_space_map.py` dodaje do niej pola, które LIDAR
+widzi jako puste, i publikuje `/map_nav`. Z `/map_nav` korzystają nawigacja
+i RViz, a z `/map` mapa cieplna WiFi i zapis mapy.
 
 ## Wybór świata
 
@@ -193,13 +210,3 @@ ls ./turtlebot_maps/pokoj_01.*
 
 Zapis obejmuje obraz mapy i plik YAML. Kolejny zapis wykonaj pod inną
 nazwą, aby zachować ten wynik. Nowa sesja symulacji rozpoczyna mapowanie od zera.
-
-## Gdy symulacja nie działa
-
-| Objaw | Co sprawdzić |
-|---|---|
-| `ros2: command not found` lub brak `rclpy` | Wczytaj `setup.bash` w tym samym terminalu i sprawdź instalację zależności. |
-| Brak pliku świata, `astar` albo `dwa` | Uruchom polecenie w katalogu z pełną kopią plików symulacji. |
-| Robot stoi w trybie `manual` | Uruchom `keys` w drugim terminalu, kliknij go i przytrzymaj **W**. |
-| Robot nie jedzie do celu | Poczekaj na mapę i wskaż bliski punkt w wolnym obszarze. Sprawdź komunikaty w terminalu. |
-| RViz nie pokazuje mapy | Sprawdź, czy symulacja działa i czy w RViz `Fixed Frame` ma wartość `map`. W dodatkowym terminalu możesz sprawdzić publikację mapy przez `ros2 topic info /map --verbose`. |

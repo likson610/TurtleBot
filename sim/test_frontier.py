@@ -23,6 +23,7 @@ def test_distance_field_straight_and_wall():
 
 def test_clusters_drop_small():
     data = np.zeros((20, 20), dtype=int)
+    data[:, 0] = data[:, 19] = data[19, :] = 100  # walls: grid edges are not frontier
     data[0, :] = -1
     data[10, 19] = -1
     reachable = np.ones_like(data, dtype=bool)
@@ -120,10 +121,23 @@ def test_frontier_target_cells_keeps_area_around_target():
 
 
 def test_frontier_closed_uses_fraction_of_target_cells():
-    data = np.zeros((5, 10), dtype=int)
-    data[0, :] = -1
-    cells = np.array([(1, c) for c in range(10)])
+    data = np.zeros((5, 12), dtype=int)
+    data[:, 0] = data[:, 11] = data[4, :] = 100           # walls: grid edges are not frontier
+    data[0, 1:11] = -1
+    cells = np.array([(1, c) for c in range(1, 11)])
     assert frontier_closed(data, cells) is False          # 10/10 still frontier
-    data[0, :9] = 0                                        # 2 of 10 left (< 30%)
+    data[0, 1:10] = 0                                      # 2 of 10 left (< 30%)
     assert frontier_closed(data, cells) is True
     assert frontier_closed(data, np.empty((0, 2), dtype=int)) is True
+
+
+def test_free_cells_on_map_border_are_frontier():
+    # SLAM map bounds come only from obstacle hits: beyond the grid edge is unexplored
+    data = np.zeros((10, 10), dtype=int)
+    reachable = np.ones_like(data, dtype=bool)
+    clusters = frontier_clusters(data, reachable, min_size=10)
+    assert len(clusters) == 1
+    assert len(clusters[0]) == 36  # whole border ring of a 10x10 grid
+    data[0, :] = 100               # a wall along the top edge is not a frontier
+    cells = frontier_clusters(data, reachable, min_size=1)[0]
+    assert not np.any(cells[:, 0] == 0)

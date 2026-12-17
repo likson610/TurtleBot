@@ -20,7 +20,7 @@ Visualization Manager:
       Enabled: true
       Alpha: 0.7
       Topic:
-        Value: /map
+        Value: /map_nav
         Reliability Policy: Reliable
         Durability Policy: Transient Local
         Depth: 1

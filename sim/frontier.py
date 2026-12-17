@@ -33,8 +33,13 @@ def distance_field(grid_map, start):
 
 
 def frontier_mask(data):
-    '''Free cells with at least one unknown 8-neighbour.'''
-    return (data == 0) & binary_dilation(data == -1, structure=EIGHT)
+    '''Free cells with at least one unknown 8-neighbour; cells outside the grid count as unknown.
+
+    slam_toolbox sizes the map from obstacle hits only, so with a short LIDAR open space beyond
+    the grid edge is unexplored even though the edge cells themselves are free.
+    '''
+    unknown = np.pad(data == -1, 1, constant_values=True)
+    return (data == 0) & binary_dilation(unknown, structure=EIGHT)[1:-1, 1:-1]
 
 
 def frontier_clusters(data, reachable, min_size):

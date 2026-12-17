@@ -1,22 +1,31 @@
 import argparse
 from pathlib import Path
+import re
 import shlex
 import sys
 import time
 
 HERE = Path(__file__).resolve().parent
 KEY_TIMEOUT = 0.6  # Terminal key-repeat delay is commonly about half a second.
+LIDAR_RANGE = 2.0  # [m] simulated LIDAR range (TurtleBot3 LDS-01 model has 3.5 m)
 
 # SLAM settings
 SLAM = dict(
     use_sim_time=True, mode='mapping', odom_frame='odom', map_frame='map',
+    # max_laser_range is set by slam_params(). SLAM gets the raw /scan: Karto scan matching uses
+    # unfiltered points, so fake finite readings for no-return rays would corrupt the pose.
+    # Free space seen by those rays is added to /map_nav by free_space_map.py instead.
     base_frame='base_footprint', scan_topic='/scan', resolution=0.05,
-    min_laser_range=0.12, max_laser_range=3.5, throttle_scans=1,
+    min_laser_range=0.12, max_laser_range=2.0, throttle_scans=1,
     transform_publish_period=0.02, map_update_interval=1.0,
     minimum_time_interval=0.1, transform_timeout=0.5, tf_buffer_duration=30.0,
     minimum_travel_distance=0.05, minimum_travel_heading=0.05,
     check_min_dist_and_heading_precisely=True,
     use_scan_matching=True, do_loop_closing=True,
+    # Trust odometry more: with a short LIDAR few hits are in range and scan matching alone
+    # turns the pose by 10+ degrees (Karto defaults: 0.5 / 1.0 / 0.5 / 0.9).
+    distance_variance_penalty=0.1, angle_variance_penalty=0.1,
+    minimum_distance_penalty=0.2, minimum_angle_penalty=0.2,
 )
 
 
@@ -52,15 +61,38 @@ def parse_args(argv=None, modes=('manual', 'goals', 'explore', 'keys'), default=
                         help='Tłumienie WiFi na niższą przeszkodę (meble), dB; domyślnie 2.')
     parser.add_argument('--locate-ap', action='store_true',
                         help='Szacuj pozycję routera z pomiarów RSSI (/wifi/ap_estimate); włącza --wifi.')
+    parser.add_argument('--lidar-range', type=float, default=LIDAR_RANGE, metavar='M',
+                        help=f'Zasięg symulowanego LIDAR-u, m; domyślnie {LIDAR_RANGE}. 3.5 = oryginalny LDS-01.')
     args = parser.parse_args(argv)
     if args.speed > 0.22 or args.turn > 2.84:
         parser.error('Dla Burgera użyj --speed <= 0.22 oraz --turn <= 2.84.')
     args.wifi = args.wifi or args.locate_ap
     if args.wall_loss < 0 or args.obstacle_loss < 0:
         parser.error('--wall-loss i --obstacle-loss muszą być >= 0 dB.')
+    if not 0.3 <= args.lidar_range <= 30.0:
+        parser.error('--lidar-range musi być w zakresie 0.3–30 m.')
     if args.wifi and args.mode == 'keys':
         parser.error('--wifi dodaj do polecenia symulacji (manual/goals/explore), nie do keys.')
     return args
+
+
+def slam_params(args):
+    '''SLAM settings matched to the simulated LIDAR range.'''
+    return dict(SLAM, max_laser_range=float(args.lidar_range))
+
+
+def frontier_standoff(lidar_range):
+    '''Exploration stop distance before a frontier: inside LIDAR range, at most 1 m.'''
+    return min(1.0, 0.5 * lidar_range)
+
+
+def lidar_model_sdf(text, max_range):
+    '''Robot model SDF with the LIDAR maximum range replaced.'''
+    pattern = re.compile(r'(<range>\s*<min>[^<]*</min>\s*<max>)[^<]*(</max>)')
+    out, count = pattern.subn(rf'\g<1>{float(max_range)}\g<2>', text)
+    if count != 1:
+        raise RuntimeError(f'Model robota: oczekiwano jednego zakresu LIDAR-u, znaleziono {count}.')
+    return out
 
 
 def bridge_arguments():
@@ -239,10 +271,11 @@ def build_launch(args):
              arguments=bridge_arguments(), parameters=[{'use_sim_time': True}], output='screen'),
     ])
     spawn = Node(package='ros_gz_sim', executable='create', output='screen',
-                 arguments=['-name', 'burger', '-file', str(model), '-z', '0.01',
+                 arguments=['-name', 'burger', '-z', '0.01', '-string',
+                            lidar_model_sdf(model.read_text(encoding='utf-8'), args.lidar_range),
                             '-x', str(args.x), '-y', str(args.y)])
     slam = LifecycleNode(package='slam_toolbox', executable='async_slam_toolbox_node',
-                         name='slam_toolbox', namespace='', parameters=[SLAM], output='screen')
+                         name='slam_toolbox', namespace='', parameters=[slam_params(args)], output='screen')
 
     activate = RegisterEventHandler(OnStateTransition(
         target_lifecycle_node=slam, start_state='configuring', goal_state='inactive',
@@ -254,7 +287,10 @@ def build_launch(args):
         lifecycle_node_matcher=matches_action(slam),
         transition_id=Transition.TRANSITION_CONFIGURE,
     ))
-    after_spawn = [activate, slam, configure]
+    free_space = ExecuteProcess(
+        cmd=[sys.executable, str(HERE / 'free_space_map.py'), '--ros-args', '-p', 'use_sim_time:=true',
+             '-p', f"free_range:={slam_params(args)['max_laser_range']}"], output='screen')
+    after_spawn = [free_space, activate, slam, configure]
     if not args.no_rviz:
         after_spawn.append(Node(package='rviz2', executable='rviz2',
                                 arguments=['-d', str(HERE / 'view.rviz')],
@@ -265,7 +301,9 @@ def build_launch(args):
                  '-p', 'use_sim_time:=true', '-p', f'explore:={str(args.mode == "explore").lower()}',
                  '-p', f'max_linear_vel:={args.speed}',
                  '-p', f'max_angular_vel:={args.turn}',
-                 '-p', f'min_angular_vel:={-args.turn}'], output='screen',
+                 '-p', f'min_angular_vel:={-args.turn}',
+                 '-p', f'frontier_standoff:={frontier_standoff(args.lidar_range)}',
+                 '-p', 'map_topic:=/map_nav'], output='screen',
         ))
     if args.wifi:
         after_spawn.append(ExecuteProcess(
