@@ -1,0 +1,12 @@
+wifi_scanner_node:
+  ros__parameters:
+    interface: ""                 # puste = auto
+    required_driver: "ath9k_htc" 
+    scan_frequencies: [2412, 2437, 2462]   # 1, 6, 11
+    frame_id: "base_footprint"
+    scan_period: 1.0              # [s]
+    scan_timeout: 5.0             # [s] na AR9271 trwa ~1.95 s (3 kanały)
+    stats_every: 30
+    wait_for_map: true
+    map_topic: "/map"
+    verbose: false
